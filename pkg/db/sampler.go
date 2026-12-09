@@ -162,7 +162,9 @@ func (dbService *SelfSwabbingExtDBService) CleanUpExpiredSlotReservations(instan
 	ctx, cancel := dbService.getContext()
 	defer cancel()
 
-	ref := time.Now().AddDate(0, 0, -7).Unix()
+	// The SwabSample invitation is only valid for 2 hours; a reservation without a
+	// response after that is released so the slot can be used again in the same week.
+	ref := time.Now().Add(-2 * time.Hour).Unix()
 	filter := bson.M{
 		"$and": bson.A{
 			bson.M{"time": bson.M{"$lt": ref}},
