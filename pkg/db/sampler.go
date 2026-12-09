@@ -154,7 +154,18 @@ func (dbService *SelfSwabbingExtDBService) ConfirmSlot(instanceID string, partic
 	opts := options.FindOneAndUpdate()
 	opts.SetSort(bson.D{{Key: "time", Value: -1}})
 	err := dbService.collectionRefUsedSlots(instanceID).FindOneAndUpdate(ctx, filter, update, opts).Decode(&res)
+	if err != mongo.ErrNoDocuments {
+		return err
+	}
 
+	// The reservation was already released by CleanUpExpiredSlotReservations, but the
+	// participant confirmed and the study rules register them as sampled. Record the
+	// confirmed slot anyway so the weekly count matches the samples actually taken.
+	_, err = dbService.collectionRefUsedSlots(instanceID).InsertOne(ctx, UsedSlot{
+		Time:          time.Now().Unix(),
+		ParticipantID: participantID,
+		Status:        USED_SLOT_STATUS_CONFIRMED,
+	})
 	return err
 }
 
