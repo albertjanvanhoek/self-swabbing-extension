@@ -102,23 +102,14 @@ func (dbService *SelfSwabbingExtDBService) ReserveSlot(instanceID string, partic
 	ctx, cancel := dbService.getContext()
 	defer cancel()
 
-	var newUsedSlot UsedSlot
+	// A participant selected again (a new weekly within 2 hours) gets a new invitation,
+	// so their existing reservation is renewed to expire together with it.
 	filter := bson.M{
 		"participantID": participantID,
 		"status":        USED_SLOT_STATUS_RESERVED,
 	}
-	err := dbService.collectionRefUsedSlots(instanceID).FindOne(ctx, filter).Decode(&newUsedSlot)
-	if err == nil {
-		return nil
-	}
-
-	newUsedSlot = UsedSlot{
-		Time:          time.Now().Unix(),
-		ParticipantID: participantID,
-		Status:        USED_SLOT_STATUS_RESERVED,
-	}
-
-	_, err = dbService.collectionRefUsedSlots(instanceID).InsertOne(ctx, newUsedSlot)
+	update := bson.M{"$set": bson.M{"time": time.Now().Unix()}}
+	_, err := dbService.collectionRefUsedSlots(instanceID).UpdateOne(ctx, filter, update, options.Update().SetUpsert(true))
 	return err
 }
 
@@ -135,7 +126,10 @@ func (dbService *SelfSwabbingExtDBService) CancelSlotReservation(instanceID stri
 	opts := options.FindOneAndDelete()
 	opts.SetSort(bson.D{{Key: "time", Value: -1}})
 	err := dbService.collectionRefUsedSlots(instanceID).FindOneAndDelete(ctx, filter, opts).Decode(&res)
-
+	if err == mongo.ErrNoDocuments {
+		// Already released by CleanUpExpiredSlotReservations: the slot is free.
+		return nil
+	}
 	return err
 }
 
@@ -161,11 +155,19 @@ func (dbService *SelfSwabbingExtDBService) ConfirmSlot(instanceID string, partic
 	// The reservation was already released by CleanUpExpiredSlotReservations, but the
 	// participant confirmed and the study rules register them as sampled. Record the
 	// confirmed slot anyway so the weekly count matches the samples actually taken.
-	_, err = dbService.collectionRefUsedSlots(instanceID).InsertOne(ctx, UsedSlot{
-		Time:          time.Now().Unix(),
-		ParticipantID: participantID,
-		Status:        USED_SLOT_STATUS_CONFIRMED,
-	})
+	// A confirmed slot of the last day means this is a repeated submission of the same
+	// confirmation (participants are not invited again for 10 days after a sample), so
+	// it is not counted twice.
+	now := time.Now()
+	_, err = dbService.collectionRefUsedSlots(instanceID).UpdateOne(ctx,
+		bson.M{
+			"participantID": participantID,
+			"status":        USED_SLOT_STATUS_CONFIRMED,
+			"time":          bson.M{"$gte": now.Add(-24 * time.Hour).Unix()},
+		},
+		bson.M{"$setOnInsert": bson.M{"time": now.Unix()}},
+		options.Update().SetUpsert(true),
+	)
 	return err
 }
 
@@ -175,7 +177,9 @@ func (dbService *SelfSwabbingExtDBService) CleanUpExpiredSlotReservations(instan
 
 	// The SwabSample invitation is only valid for 2 hours; a reservation without a
 	// response after that is released so the slot can be used again in the same week.
-	ref := time.Now().Add(-2 * time.Hour).Unix()
+	// The 5 extra minutes cover the delay and clock difference between this service
+	// stamping the reservation and the study engine setting the invitation's deadline.
+	ref := time.Now().Add(-(2*time.Hour + 5*time.Minute)).Unix()
 	filter := bson.M{
 		"$and": bson.A{
 			bson.M{"time": bson.M{"$lt": ref}},
